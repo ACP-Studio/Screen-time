@@ -51,7 +51,7 @@ The basic project can run from its Python source file:
   -----------------------------------------------------------------------
   File or folder                      What it is
   ----------------------------------- -----------------------------------
-  `screentime_updated.py`             The main application. It contains
+  `screentime.py`             The main application. It contains
                                       the interface, tracking logic,
                                       settings, reports, focus tools,
                                       voice assistant, and startup code.
@@ -154,7 +154,7 @@ Your project folder should contain at least:
 
 ``` text
 ScreenTime/
-├── screentime_updated.py
+├── screentime.py
 └── README.md
 ```
 
@@ -197,13 +197,13 @@ environment that will run ScreenTime.
 From the project folder, run:
 
 ``` bash
-python screentime_updated.py
+python screentime.py
 ```
 
 Or:
 
 ``` bash
-py screentime_updated.py
+py screentime.py
 ```
 
 The main window should open and the tracker should begin working. Keep
@@ -274,14 +274,14 @@ python -m pip install pyinstaller pillow
 4.  Build the executable:
 
 ``` bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name ScreenTime screentime_updated.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name ScreenTime screentime.py
 ```
 
 5.  When the build finishes, look inside the `dist` folder:
 
 ``` text
 ScreenTime/
-├── screentime_updated.py
+├── screentime.py
 ├── build/
 ├── dist/
 │   └── ScreenTime.exe
@@ -296,7 +296,7 @@ If you have an `.ico` file, place it in the project folder and use the
 `--icon` option:
 
 ``` bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name ScreenTime --icon screentime.ico screentime_updated.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name ScreenTime --icon screentime.ico screentime.py
 ```
 
 Replace `screentime.ico` with the exact filename of your icon.
@@ -655,7 +655,7 @@ You can test command interpretation by typing a phrase into the
 command-line mode:
 
 ``` bash
-python screentime_updated.py --voice-text "open reports"
+python screentime.py --voice-text "open reports"
 ```
 
 This is useful for developers who want to test command parsing without
@@ -701,13 +701,13 @@ action rather than simply hiding the window.
 ## 14. Things you can change in the code
 
 The project is implemented mainly in one Python file:
-`screentime_updated.py`.
+`screentime.py`.
 
 Open it in Visual Studio Code or another code editor. Use **Ctrl+F** to
 search for the names listed below.
 
 > **Line-number note:** The line references below match the supplied
-> version of `screentime_updated.py`. Adding or removing code changes
+> version of `screentime.py`. Adding or removing code changes
 > later line numbers. Search for the function or variable name if your
 > version has different line positions.
 
@@ -956,16 +956,16 @@ and troubleshooting.
   ------------------------------------------------------------------------------------------------
   Action                              Command
   ----------------------------------- ------------------------------------------------------------
-  Start the normal application        `python screentime_updated.py`
+  Start the normal application        `python screentime.py`
 
-  Start the background tracker only   `python screentime_updated.py --daemon`
+  Start the background tracker only   `python screentime.py --daemon`
 
-  Start with performance timing       `python screentime_updated.py --perf`
+  Start with performance timing       `python screentime.py --perf`
   diagnostics                         
 
-  Listen for one voice command        `python screentime_updated.py --voice`
+  Listen for one voice command        `python screentime.py --voice`
 
-  Test voice-command interpretation   `python screentime_updated.py --voice-text "open reports"`
+  Test voice-command interpretation   `python screentime.py --voice-text "open reports"`
   with typed text                     
   ------------------------------------------------------------------------------------------------
 
