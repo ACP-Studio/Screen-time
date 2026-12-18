@@ -19,6 +19,17 @@ A screen-time tracker for your PC. It runs quietly in the background, counts how
 - Voice control: click **Voice** and say things like "how much screen time today" or "set a Chrome limit to 2 hours".
 - Reports, themes, and your own wallpaper and logo (put a `logo.png` next to `screentime.py`).
 
+## Your name, password and logo
+
+- **First time you open it**, ScreenTime asks for your name and offers an optional password. You can skip both.
+- **Change any of it later** in **Settings**: the card at the top right has **Edit profile** (name, logo, password) and **Lock now**.
+- **Password:** if you set one, ScreenTime asks for it every time the window opens, including after you close it to the tray. Tracking keeps running in the background while it is locked.
+- **Logo:** pick any picture in **Edit profile > Choose image**. It shows top-left, in the title bar and in the tray. To ship a logo with the repo instead, put a file called `logo.png` next to `screentime.py`.
+
+> The password is a simple lock for the window, enough to keep people from casually looking at your usage. It does not encrypt your data files.
+
+**Forgot your password?** Close ScreenTime (tray icon > Exit), open `.screentime_settings.json` in your user folder with Notepad, set `"pw_hash"` and `"pw_salt"` to `""`, save, and start ScreenTime again.
+
 ## Requirements
 
 - Windows with Python 3.8 or newer (the installer can get Python for you)
@@ -46,7 +57,16 @@ python screentime.py
 Everything stays on your computer, in your user folder:
 
 - `~/.time_tracker.json` - your usage data
-- `~/.screentime_settings.json` - your settings
+- `~/.screentime_settings.json` - your settings (including your name and the password lock)
+- `~/.screentime_logo.png` - your logo, if you picked one
+
+## Backups and recovery
+
+Your history is saved safely: each save is fully written to disk before it replaces the old file, and the app keeps backup copies next to your data (`.time_tracker.json.bak`, updated every couple of minutes, and `.time_tracker.json.daily.bak`, the first copy of each day). If the data file is ever damaged, for example by a power cut, ScreenTime brings the newest good copy back by itself. The damaged file is kept as `.time_tracker.json.corrupt-...` in case you want to look at it.
+
+**No data for a morning?** ScreenTime can only count time while its tracker is running. Turn on **Settings > Launch at startup** so tracking starts with your PC, even if you don't open the window.
+
+**Delete history** in Settings also deletes these backup copies.
 
 ## Uninstall
 
