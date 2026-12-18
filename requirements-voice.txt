@@ -1,0 +1,3 @@
+# Optional: only needed for voice control
+SpeechRecognition
+pyaudio
