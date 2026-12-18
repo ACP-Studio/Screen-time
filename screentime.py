@@ -20,6 +20,8 @@ import base64
 import copy
 import csv
 import ctypes
+import hashlib
+import hmac
 import io
 import json
 import math
@@ -73,6 +75,7 @@ DEFAULTS = {
     "fs": {"len": 1500, "end": None, "left": None}, "schedule": [], "wallpaper": "",
     "lock_min": 60,  # last Unlimited focus duration in minutes (0 = no limit)
     "lock_mode": "full", "lock_rounds": 1, "goal": "", "allowed": {}, "early": {},
+    "name": "", "pw_salt": "", "pw_hash": "", "welcomed": False,  # profile: your name, optional password (salted hash), first-run done
 }
 
 PRETTY = {"chrome.exe": "Chrome", "code.exe": "VS Code", "discord.exe": "Discord", "spotify.exe": "Spotify",
@@ -464,27 +467,88 @@ class FileLock:
                 pass
 
 
-def load(strict=False):
-    """Read the usage data. A corrupt file is backed up (never silently replaced). With strict=True a file that
-    exists but can't be read right now raises OSError, so callers don't overwrite good history with {}."""
+BACKUPS = (DATA_FILE + ".bak", DATA_FILE + ".daily.bak")  # newest copy (every ~2 min) and the first copy of each day
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("not a dictionary")
+    return data
+
+
+def recover_data():
+    """The data file is damaged or empty (a power cut or crash can leave it that way). Keep it aside for inspection,
+    then bring back the newest good backup instead of starting from an empty history. Returns (data, restored)."""
+    try:
+        if os.path.getsize(DATA_FILE) > 0:  # one copy per damaged file, so reading it again and again doesn't pile up copies
+            side = f"{DATA_FILE}.corrupt-{int(os.path.getmtime(DATA_FILE))}"
+            if not os.path.exists(side):
+                shutil.copyfile(DATA_FILE, side)
+    except OSError:
+        pass
+    for b in BACKUPS:
+        try:
+            data = _read_json(b)
+            if data:
+                return data, True
+        except (OSError, ValueError):
+            continue
+    return {}, False
+
+
+def read_data(strict=False):
+    """-> (data, restored). restored is True when the file was unreadable and a backup was used instead; the next save
+    then writes it back to the real file. With strict=True a file that exists but can't be read right now raises OSError,
+    so callers don't overwrite good history with {}."""
     for attempt in range(3):
         try:
-            with open(DATA_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            return _read_json(DATA_FILE), False
         except FileNotFoundError:
-            return {}
+            return {}, False
         except ValueError:
-            try:
-                shutil.copyfile(DATA_FILE, DATA_FILE + ".corrupt")
-            except OSError:
-                pass
-            return {}
+            return recover_data()
         except OSError:
             time.sleep(0.05)
     if strict:
         raise OSError("usage data is locked or unreadable")
-    return {}
+    return {}, False
+
+
+def load(strict=False):
+    return read_data(strict)[0]
+
+
+def backup_data(data):
+    """Called right after the data file was read successfully (so the copy is known to be good): keep a copy at most
+    every 2 minutes, plus the first one of each day. Never copies an empty history over a good one."""
+    if not data:
+        return
+    try:
+        bak = BACKUPS[0]
+        if not os.path.exists(bak) or time.time() - os.path.getmtime(bak) >= 120:
+            shutil.copyfile(DATA_FILE, bak)
+        daily = BACKUPS[1]
+        if not os.path.exists(daily) or time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(daily))) != date.today().isoformat():
+            shutil.copyfile(DATA_FILE, daily)
+    except OSError:
+        pass
+
+
+def remove_backups():
+    """'Delete history' means it: the backup copies and any damaged-file copies go too."""
+    folder, base = os.path.split(DATA_FILE)
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for n in names:
+        if n.startswith(base + ".") and (n.endswith(".bak") or ".corrupt" in n):
+            try:
+                os.remove(os.path.join(folder, n))
+            except OSError:
+                pass
 
 
 def _write(path, obj):
@@ -495,6 +559,8 @@ def _write(path, obj):
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(obj, f)
+                f.flush()
+                os.fsync(f.fileno())  # on disk BEFORE it replaces the old file: a power cut can't leave an empty file
             os.replace(tmp, path)
             return True
         except OSError:
@@ -575,6 +641,23 @@ def try_settings():
 
 def save_settings(st):
     return _write(SET_FILE, st)
+
+
+def hash_password(pw, salt=None):
+    """A salted PBKDF2 hash: the password itself is never stored."""
+    salt = salt or secrets.token_bytes(16)
+    return salt.hex(), hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 200_000).hex()
+
+
+def check_password(st, pw):
+    """True when no password is set, or when pw is the right one."""
+    if not st.get("pw_hash"):
+        return True
+    try:
+        _, h = hash_password(pw, bytes.fromhex(st.get("pw_salt", "")))
+        return hmac.compare_digest(h, st["pw_hash"])
+    except Exception:
+        return False
 
 
 def log_error():
@@ -806,7 +889,7 @@ def flush(pending):
     ok = False
     with FileLock(DATA_FILE):
         try:
-            data = load(strict=True)
+            data, restored = read_data(strict=True)
         except OSError:
             data = None
         if data is not None:
@@ -826,6 +909,8 @@ def flush(pending):
                     day["first"] = min(day["first"], p["first"]) if day["first"] else p["first"]
                 day["last"] = max(day["last"], p.get("last", 0))
             ok = save(data)
+            if ok and not restored:
+                backup_data(data)  # just written and synced to disk, so it is good: keep a copy
     if ok:
         pending.clear()
         flush.saved = data
@@ -3208,18 +3293,29 @@ def load_font(sans, size, bold):
 
 
 LOGO_NAMES = ("logo.png", "logo.webp", "logo.jpg", "logo.jpeg", "logo.ico", "logo.bmp")
+LOGO_HOME = os.path.join(HOME, ".screentime_logo.png")  # the logo you pick in Settings > Profile
 
 
 def find_logo():
-    """Your own logo: a file called logo.png (or .webp/.jpg/.ico) next to this script, or ~/.screentime_logo.png."""
+    """Your own logo: the one picked in Settings, else a file called logo.png (or .webp/.jpg/.ico) next to this script."""
+    if os.path.isfile(LOGO_HOME):
+        return LOGO_HOME
     here = os.path.dirname(os.path.abspath(__file__))
     for folder in (here, os.getcwd()):
         for n in LOGO_NAMES:
             p = os.path.join(folder, n)
             if os.path.isfile(p):
                 return p
-    p = os.path.join(os.path.expanduser("~"), ".screentime_logo.png")
-    return p if os.path.isfile(p) else None
+    return None
+
+
+def logo_key():
+    """Which logo file, and when it last changed (so a new logo is never drawn from an old cached picture)."""
+    p = find_logo()
+    try:
+        return (p, os.path.getmtime(p)) if p else (None, 0)
+    except OSError:
+        return (p, 0)
 
 
 def logo_image(px):
@@ -3272,6 +3368,7 @@ class UI:
         self.shake = False
         self.voice = False  # False, or "wait" / "install" / "speak" (listening) / "think" / "talk" while a voice session runs
         self.voice_text = None  # {"heard", "reply", "t"}: last thing said and the answer, shown in the top bar
+        self.locked = False  # a password is set and not typed yet: only the lock screen is drawn
 
     # ----- colours -----
     def colors(self):
@@ -3332,9 +3429,10 @@ class UI:
         self.topbar()
         self.logo(16, 7, 30)
         self.tx(58, 22, "SCREENTIME", 16, b=True, anc="w", sans=True, ls=0.96)
-        self.voice_bar()
-        self.sidebar()
-        getattr(self, "p_" + self.page.lower())()
+        if not self.locked:
+            self.voice_bar()
+            self.sidebar()
+            getattr(self, "p_" + self.page.lower())()
         if self.modal:
             self.draw_modal()
         self.entry_bg = self.sample(self.entry_rect) if self.entry_rect else None
@@ -3479,7 +3577,7 @@ class UI:
 
     def logo(self, x, y, s):
         px = max(8, round(s * self.k))
-        img = _cached(("logo", px, find_logo()), lambda: logo_image(px))
+        img = _cached(("logo", px, logo_key()), lambda: logo_image(px))
         self.im.paste(img, (round(self.X(x)), round(self.Y(y))), img)
 
     def segmented(self, right, y, items, current, setter, seg_w=76):
@@ -3799,10 +3897,14 @@ class UI:
         self.st[key] = val
         save_settings(self.st)
 
-    def open_modal(self, title, prompt, init="", cb=None, kind="str", lo=None, hi=None, ok="OK", validate=None, chips=None):
+    def open_modal(self, title, prompt, init="", cb=None, kind="str", lo=None, hi=None, ok="OK", validate=None, chips=None,
+                   secret=False, skip=None, nocancel=False):
+        """secret: the box shows dots (with a Show button). skip: (label, callback) replaces Cancel.
+        nocancel: no Cancel button and Esc does nothing (the unlock screen)."""
         self.mid += 1
         self.modal = {"id": self.mid, "title": title, "prompt": prompt, "init": init, "text": init, "cb": cb,
-                      "kind": kind, "lo": lo, "hi": hi, "ok": ok, "err": "", "validate": validate, "chips": chips or []}
+                      "kind": kind, "lo": lo, "hi": hi, "ok": ok, "err": "", "validate": validate, "chips": chips or [],
+                      "secret": secret, "skip": skip, "nocancel": nocancel, "reveal": False}
 
     # ----- simple pickers: big one-click choices instead of typing into a box -----
     COMMON_APPS = ["Chrome", "Discord", "Spotify", "Steam", "Telegram", "WhatsApp", "Slack", "Edge", "Firefox", "Zoom"]
@@ -3873,7 +3975,12 @@ class UI:
             m["cb"](v)
 
     def modal_cancel(self):
+        m = self.modal
+        if m and m.get("nocancel") and not m.get("skip"):
+            return
         self.modal = None
+        if m and m.get("skip"):
+            m["skip"][1]()
 
     def draw_modal(self):
         m = self.modal
@@ -3882,6 +3989,8 @@ class UI:
             return self.draw_setup(m)
         if m["kind"] == "report":
             return self.draw_report(m)
+        if m["kind"] == "profile":
+            return self.draw_profile(m)
         choice = m["kind"] == "choice"
         entry = m["kind"] in ("str", "float")
         rows = -(-len(m["options"]) // 3) if choice else 0
@@ -3891,7 +4000,7 @@ class UI:
         x, y = (1440 - w) / 2, (960 - h) / 2
         self.modal_box = (x, y, w, h)
         self.dialog_glass(x, y, w, h, 26)
-        self.tx(x + 32, y + 30, m["title"], 20, b=True, sans=True)
+        self.tx(x + 32, y + 30, m["title"], 20, b=True, sans=True, mw=456)
         self.tx(x + 32, y + 66, m["prompt"], 13, self.tc(0.7), w=456)
         if choice:
             cw = (456 - 2 * 10) / 3
@@ -3902,7 +4011,10 @@ class UI:
             return
         if entry:
             self.field(x + 32, y + 118, 456, 46)
-            self.modal_rect = (x + 48, y + 130, 424, 22)
+            secret = m.get("secret")
+            self.modal_rect = (x + 48, y + 130, 348 if secret else 424, 22)
+            if secret:
+                self.pill(x + w - 32 - 8 - 66, y + 125, 66, 32, "Hide" if m.get("reveal") else "Show", False, self.toggle_reveal, 12)
             if m["err"]:
                 self.tx(x + 32, y + 174, m["err"], 12, ERROR)
             if chips:
@@ -3914,7 +4026,177 @@ class UI:
         by = y + h - 32 - 40
         self.pill(x + w - 132, by, 100, 40, m["ok"], True, self.modal_ok)
         if m["kind"] != "info":
-            self.pill(x + w - 244, by, 100, 40, "Cancel", False, self.modal_cancel)
+            if m.get("skip"):
+                self.pill(x + w - 244, by, 100, 40, m["skip"][0], False, self.modal_cancel)
+            elif not m.get("nocancel"):
+                self.pill(x + w - 244, by, 100, 40, "Cancel", False, self.modal_cancel)
+
+    # ----- profile: your name, an optional password, your logo -----
+    def greeting(self):
+        n = (self.st.get("name") or "").strip()
+        if not n:
+            return ""
+        h = datetime.now().hour
+        return f"{'Good morning' if h < 12 else 'Good afternoon' if h < 18 else 'Good evening'}, {n}"
+
+    def boot(self):
+        """Called once when the window opens: the password screen if there is a password, else the welcome on first run."""
+        if self.st.get("pw_hash"):
+            self.locked = True
+            self.open_unlock()
+        elif not self.st.get("welcomed"):
+            self.open_welcome()
+
+    def open_unlock(self):
+        n = (self.st.get("name") or "").strip()
+        self.open_modal(f"Welcome back, {n}" if n else "ScreenTime is locked", "Enter your password to open ScreenTime.",
+                        "", self.unlock_ok, ok="Unlock", secret=True, nocancel=True,
+                        validate=lambda v: None if check_password(self.st, v) else "Wrong password. Try again.")
+
+    def unlock_ok(self, _v):
+        self.locked = False
+        if self.app:
+            self.app.pcache.clear()
+
+    def lock_now(self):
+        if not self.st.get("pw_hash"):
+            return
+        self.locked = True
+        self.open_unlock()
+        if self.app:
+            self.app.pcache.clear()
+
+    def relock(self):
+        """The window was closed to the tray: with a password set, it asks for it again next time."""
+        if self.st.get("pw_hash") and not self.locked:
+            self.lock_now()
+
+    def open_welcome(self):
+        self.open_modal("Welcome to ScreenTime", "First, what should I call you?", "", self.welcome_name, ok="Continue",
+                        nocancel=True, skip=("Skip", lambda: self.welcome_name("")),
+                        validate=lambda v: "Keep it under 30 characters." if len(v) > 30 else None)
+
+    def welcome_name(self, v):
+        self.st["name"], self.st["welcomed"] = v.strip()[:30], True
+        save_settings(self.st)
+        n = self.st["name"]
+        self.set_password(title=f"Nice to meet you, {n}" if n else "Add a password?",
+                          prompt="Optional: ask for a password whenever the window opens. You can change it later in Settings.",
+                          skip=("No thanks", lambda: None), ok="Next")
+
+    def set_password(self, title="Choose a password", prompt="You'll type it each time the window opens.", skip=None,
+                     ok="Next", then=None):
+        def first(pw):
+            self.open_modal("Confirm password", "Type the same password once more.", "",
+                            lambda c: self.save_password(pw, then), ok="Save", secret=True,
+                            validate=lambda c: None if c == pw else "These don't match. Try again.")
+        self.open_modal(title, prompt, "", first, ok=ok, secret=True, skip=skip,
+                        validate=lambda v: "Use at least 4 characters." if len(v) < 4 else None)
+
+    def save_password(self, pw, then=None):
+        salt, h = hash_password(pw)
+        self.st.update(pw_salt=salt, pw_hash=h)
+        save_settings(self.st)
+        if then:
+            then()
+
+    def ask_current(self, done, title, ok):
+        self.open_modal(title, "Enter your current password first.", "", lambda v: done(), ok=ok, secret=True,
+                        validate=lambda v: None if check_password(self.st, v) else "Wrong password. Try again.")
+
+    def change_password(self):
+        self.commit_name()
+        self.ask_current(lambda: self.set_password(title="New password", then=self.open_profile), "Change password", "Next")
+
+    def remove_password(self):
+        self.commit_name()
+
+        def done():
+            self.st.update(pw_salt="", pw_hash="")
+            save_settings(self.st)
+            self.open_profile()
+        self.ask_current(done, "Remove password", "Remove")
+
+    def add_password(self):
+        self.commit_name()
+        self.set_password(then=self.open_profile)
+
+    def toggle_reveal(self):
+        if self.modal:
+            self.modal["reveal"] = not self.modal.get("reveal")
+
+    def open_profile(self):
+        self.mid += 1
+        n = self.st.get("name", "")
+        self.modal = {"id": self.mid, "kind": "profile", "title": "Profile & security", "prompt": "", "init": n, "text": n,
+                      "cb": self.save_profile, "lo": None, "hi": None, "ok": "Save", "err": "", "validate": None}
+
+    def commit_name(self):
+        m = self.modal
+        if m and m.get("kind") == "profile":
+            v = m["text"].strip()[:30]
+            if v != self.st.get("name", ""):
+                self.set("name", v)
+
+    def save_profile(self, v):
+        self.set("name", v.strip()[:30])
+
+    def choose_logo(self):
+        if self.app:
+            self.commit_name()
+            self.app.logo_dialog(self)
+
+    def reset_logo(self):
+        if self.app:
+            self.commit_name()
+            self.app.logo_reset()
+
+    def profile_card(self, x, y):
+        """The card in the Settings header: logo, name, lock state, and the way into the profile dialog."""
+        w, h = 564, 82
+        self.card_(x, y, w, h, 24)
+        self.logo(x + 22, y + 17, 48)
+        self.hit(x + 18, y + 13, 56, 56, self.choose_logo)
+        name = (self.st.get("name") or "").strip()
+        locked = bool(self.st.get("pw_hash"))
+        self.tx(x + 86, y + 29, name or "Add your name", 17, self.tc(1 if name else 0.55), True, "w", mw=210)
+        self.tx(x + 86, y + 54, "Password lock is on" if locked else "No password set", 12, self.tc(0.6), anc="w")
+        self.pill(x + w - 22 - 112, y + 22, 112, 38, "Edit profile", False, self.open_profile, 13)
+        if locked:
+            self.pill(x + w - 22 - 112 - 10 - 92, y + 22, 92, 38, "Lock now", False, self.lock_now, 13)
+
+    def draw_profile(self, m):
+        w, h = 560, 520
+        x, y = (1440 - w) / 2, (960 - h) / 2
+        self.modal_box = (x, y, w, h)
+        self.dialog_glass(x, y, w, h, 26)
+        left = x + 32
+        label = lambda text, top: self.tx(left, top, text, 11, self.tc(0.55), True, ls=1.1)
+        self.tx(left, y + 28, "Profile & security", 24, b=True, sans=True)
+        self.tx(left, y + 62, "Your name, your logo, and an optional password.", 12, self.tc(0.6))
+        label("YOUR NAME", y + 104)
+        self.field(left, y + 124, 496, 46)
+        self.modal_rect = (left + 16, y + 136, 464, 22)
+        label("LOGO", y + 194)
+        self.logo(left, y + 214, 56)
+        self.pill(left + 76, y + 224, 150, 36, "Choose image...", False, self.choose_logo, 13)
+        if os.path.isfile(LOGO_HOME):
+            self.pill(left + 236, y + 224, 90, 36, "Reset", False, self.reset_logo, 13)
+        if m["err"]:
+            self.tx(left, y + 284, m["err"], 12, ERROR)
+        label("PASSWORD", y + 312)
+        locked = bool(self.st.get("pw_hash"))
+        self.tx(left, y + 336, "On: asked every time the window opens." if locked else
+                "Off: anyone who opens the window can see your usage.", 12, self.tc(0.65))
+        if locked:
+            self.pill(left, y + 362, 150, 36, "Change password", False, self.change_password, 13)
+            self.pill(left + 160, y + 362, 100, 36, "Remove", False, self.remove_password, 13)
+        else:
+            self.pill(left, y + 362, 140, 36, "Set password", False, self.add_password, 13)
+        by = y + h - 32 - 40
+        self.rr(left, by - 14, 496, 1, 0, self.tc(0.14))
+        self.pill(x + w - 244, by, 100, 40, "Cancel", False, self.modal_cancel)
+        self.pill(x + w - 132, by, 100, 40, "Save", True, self.modal_ok)
 
     # ----- data helpers -----
     def keys(self, back=0):
@@ -3990,7 +4272,7 @@ class UI:
         A, P = self.agg(self.keys()), self.agg(self.keys(1))
         word = {"Day": "yesterday", "Week": "last week", "Month": "last month"}[self.range]
         self.head({"Day": "TODAY", "Week": "THIS WEEK", "Month": "THIS MONTH"}[self.range],
-                  datetime.now().strftime("%A, %d %B %Y") if self.range == "Day" else
+                  (f"{self.greeting()}   ·   " if self.greeting() else "") + datetime.now().strftime("%A, %d %B %Y") if self.range == "Day" else
                   {"Week": "Last 7 days", "Month": "Last 30 days"}[self.range])
         self.segmented(1416, 76, ("Day", "Week", "Month"), self.range, lambda n: setattr(self, "range", n))
         fm = round((A["focus"] - P["focus"]) / 60)
@@ -4817,7 +5099,7 @@ class UI:
 
     def delete_history(self):
         self.open_modal("Delete history", "Remove all recorded activity? This can't be undone.",
-                        cb=lambda _: save({}), kind="confirm", ok="Delete")
+                        cb=lambda _: (save({}), remove_backups()), kind="confirm", ok="Delete")
 
     def flip(self, key):
         if key == "startup":
@@ -4890,6 +5172,7 @@ class UI:
     def p_settings(self):
         ox, oy = 268, 60
         self.head("SETTINGS", "Make the app work your way")
+        self.profile_card(ox + 584, 58)
         groups = [(0, 92, "General", [("Launch at startup", f"Start tracking when {OS_NAME} starts", "startup"),
                                       ("Start minimized", "Open the window minimized to the taskbar" if SYSTEM != "Darwin" else "Open the window minimized to the Dock", "minimized"),
                                       ("Daily summary", "Notify me with a recap at 9:00 PM", "summary")]),
@@ -6219,6 +6502,8 @@ class App(tk.Tk if tk else object):
             autostart_refresh()
         except Exception:
             self.log()
+        self.ui.boot()  # first run: welcome and name; with a password: the lock screen
+        self.set_window_icon()
         minimized = self.ui.st["minimized"]
         if minimized:
             self.iconify()
@@ -6242,7 +6527,7 @@ class App(tk.Tk if tk else object):
     def cache_key(self, page=None):
         """Everything a finished page depends on. If it is the same as when the page was drawn, the drawing is reused."""
         ui = self.ui
-        return ((page or ui.page,) + self.sig()[1:] + (ui.look(), ui.S, ui.SS, id(ui.bg)))
+        return ((page or ui.page,) + self.sig()[1:] + (ui.look(), ui.S, ui.SS, id(ui.bg), ui.locked))
 
     def cacheable(self, page):
         # the Focus page shows a live countdown: a picture drawn earlier would show an old time
@@ -6267,7 +6552,7 @@ class App(tk.Tk if tk else object):
         delay = 800
         try:
             ui = self.ui
-            busy = (self.hidden or self.anim or ui.modal or ui.live or self.hover_id is not None or self.final is None
+            busy = (self.hidden or self.anim or ui.modal or ui.locked or ui.live or self.hover_id is not None or self.final is None
                     or self.pending_id is not None or self.query_id is not None
                     or time.perf_counter() - self.last_input < 0.5)
             if busy:
@@ -6302,6 +6587,7 @@ class App(tk.Tk if tk else object):
             self.vsession.stop()
         SPEAKER.cancel()
         ensure_tracker(0)  # restart the tracker if it died, without waiting
+        self.ui.relock()  # with a password set, opening the window again asks for it
         if self.tray.ready:
             self.hidden = True
             self.pcache.clear()  # ~50 MB of prepared pages: not needed while nobody can see the window
@@ -6518,7 +6804,7 @@ class App(tk.Tk if tk else object):
         ui, m = self.ui, self.ui.modal
         return (ui.page, ui.range, ui.filter, ui.off, ui.wk, ui.q, self.mt.get(SET_FILE), self.mt.get(PATHS_FILE),
                 self.data_key, date.today().toordinal(),
-                m and (m["id"], m["err"]), ui.voice, tracker_alive(),
+                m and (m["id"], m["err"], m.get("reveal")), ui.voice, tracker_alive(),
                 ui.voice_text and (ui.voice_text["t"], time.time() - ui.voice_text["t"] < 9))
 
     def place_entry(self, win, entry, rect, bg, S):
@@ -6735,6 +7021,7 @@ class App(tk.Tk if tk else object):
         m = ui.modal
         if m and ui.modal_rect:
             self.place_entry(self.mwin, self.mentry, ui.modal_rect, ui.modal_bg or hx(mix(ui.base, TEXT, 0.16)), S)
+            self.mentry.config(show="\u2022" if (m.get("secret") and not m.get("reveal")) else "")  # dots for passwords
             if self.cur_modal != m["id"]:
                 self.cur_modal = m["id"]
                 self.mq.set(m["init"])
@@ -6827,6 +7114,8 @@ class App(tk.Tk if tk else object):
 
     def toggle_voice(self):
         """Click once to start talking to the app, click again to stop."""
+        if self.ui.locked:
+            return
         if self.vsession and self.vsession.is_alive():
             self.vsession.stop()
             return
@@ -6868,6 +7157,51 @@ class App(tk.Tk if tk else object):
             return
         ui.st["wallpaper"] = path
         ui.set("theme", "Custom")
+
+    def set_window_icon(self):
+        """The title bar / taskbar icon follows your logo (the default Tk feather is replaced by the clock emblem)."""
+        try:
+            self._icon_img = self.ImageTk.PhotoImage(logo_image(64))
+            self.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
+
+    def logo_changed(self):
+        self.pcache.clear()  # prepared pages still show the old logo
+        self.set_window_icon()
+        try:
+            if self.tray.icon:
+                self.tray.icon.icon = Tray._image()
+        except Exception:
+            pass
+
+    def logo_dialog(self, ui):
+        """Lets you pick your logo: it is shrunk to a PNG kept in your user folder and shown top-left."""
+        path = filedialog.askopenfilename(title="Choose your logo",
+                                          filetypes=[("Pictures", "*.png *.jpg *.jpeg *.webp *.bmp *.gif *.ico"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with Image.open(path) as im:
+                im = im.convert("RGBA")
+                im.thumbnail((512, 512), RESAMPLE)
+                tmp = LOGO_HOME + ".tmp"
+                im.save(tmp, "PNG")
+            os.replace(tmp, LOGO_HOME)
+        except Exception:
+            if ui.modal:
+                ui.modal["err"] = "That file could not be opened as a picture."
+            return
+        if ui.modal:
+            ui.modal["err"] = ""
+        self.logo_changed()
+
+    def logo_reset(self):
+        try:
+            os.remove(LOGO_HOME)
+        except OSError:
+            pass
+        self.logo_changed()
 
     def export_dialog(self, ui):
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
