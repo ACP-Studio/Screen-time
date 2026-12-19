@@ -86,7 +86,7 @@ if not defined PYW goto :launchask
 if not exist "%PYW%" goto :launchask
 set "ST_PYW=%PYW%"
 set "ST_DIR=%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut($d+'\ScreenTime.lnk'); $s.TargetPath=$env:ST_PYW; $s.Arguments='\"'+$env:ST_DIR+'screentime.py\"'; $s.WorkingDirectory=$env:ST_DIR; $s.Description='ScreenTime'; $s.Save()"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut($d+'\ScreenTime.lnk'); $s.TargetPath=$env:ST_PYW; $s.Arguments='\"'+$env:ST_DIR+'screentime.py\"'; $s.WorkingDirectory=$env:ST_DIR; $s.IconLocation=$env:ST_DIR+'assets\icon.ico'; $s.Description='ScreenTime'; $s.Save()"
 if errorlevel 1 goto :launchask
 echo   Shortcut created on your Desktop.
 echo.

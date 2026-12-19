@@ -1223,14 +1223,7 @@ class Tray:
 
     @staticmethod
     def _image():
-        if find_logo():
-            return logo_image(64)
-        im = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        d = ImageDraw.Draw(im)
-        d.ellipse((2, 2, 62, 62), fill=(24, 38, 32, 255), outline=(242, 165, 144, 255), width=4)
-        d.line((32, 32, 32, 14), fill=(242, 246, 239, 255), width=5)
-        d.line((32, 32, 46, 38), fill=(242, 165, 144, 255), width=5)
-        return im
+        return app_icon(64)
 
     def _start(self):
         if SYSTEM == "Darwin":  # pystray needs the main thread on macOS, so there the window goes to the Dock
@@ -3318,9 +3311,21 @@ def logo_key():
         return (p, 0)
 
 
-def logo_image(px):
+ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+ICON_PNG, ICON_ICO = os.path.join(ASSETS, "icon.png"), os.path.join(ASSETS, "icon.ico")
+
+
+def app_icon(px):
+    """The ScreenTime app icon (taskbar, window, tray). It is fixed: choosing your own logo never changes it."""
+    try:
+        return Image.open(ICON_PNG).convert("RGBA").resize((px, px), RESAMPLE)
+    except Exception:
+        return logo_image(px, custom=False)
+
+
+def logo_image(px, custom=True):
     """The logo as a px x px RGBA picture: your file if there is one (kept in proportion), otherwise a glass emblem."""
-    path = find_logo()
+    path = find_logo() if custom else None
     if path:
         try:
             im = Image.open(path).convert("RGBA")
@@ -6448,6 +6453,11 @@ def visible_data(data):
 
 class App(tk.Tk if tk else object):
     def __init__(self):
+        if SYSTEM == "Windows":  # its own identity, so the taskbar shows the ScreenTime icon instead of grouping under Python
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ACP.ScreenTime")
+            except Exception:
+                pass
         super().__init__()
         from PIL import ImageTk
         self.ImageTk = ImageTk
@@ -7159,21 +7169,22 @@ class App(tk.Tk if tk else object):
         ui.set("theme", "Custom")
 
     def set_window_icon(self):
-        """The title bar / taskbar icon follows your logo (the default Tk feather is replaced by the clock emblem)."""
+        """Title bar and taskbar icon: always the ScreenTime icon from assets/ (it does not follow your own logo)."""
         try:
-            self._icon_img = self.ImageTk.PhotoImage(logo_image(64))
-            self.iconphoto(True, self._icon_img)
+            if SYSTEM == "Windows" and os.path.isfile(ICON_ICO):
+                self.iconbitmap(default=ICON_ICO)
+            else:
+                self._icon_img = self.ImageTk.PhotoImage(app_icon(64))
+                self.iconphoto(True, self._icon_img)
         except Exception:
-            pass
+            try:
+                self._icon_img = self.ImageTk.PhotoImage(app_icon(64))
+                self.iconphoto(True, self._icon_img)
+            except Exception:
+                pass
 
     def logo_changed(self):
-        self.pcache.clear()  # prepared pages still show the old logo
-        self.set_window_icon()
-        try:
-            if self.tray.icon:
-                self.tray.icon.icon = Tray._image()
-        except Exception:
-            pass
+        self.pcache.clear()  # prepared pages still show the old logo (the taskbar/tray icon is fixed and stays)
 
     def logo_dialog(self, ui):
         """Lets you pick your logo: it is shrunk to a PNG kept in your user folder and shown top-left."""
